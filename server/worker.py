@@ -9,15 +9,34 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from .extensions import db, log_queue
-from .models import Link, Visit
+from .models import Link, Visit, Workspace
 
 
 STOP_SENTINEL = {"type": "__stop__"}
 _worker_started = False
 _worker_lock = threading.Lock()
+
+
+def _workspace_integrations(app, workspace_id: str | None) -> dict:
+    workspace = db.session.get(Workspace, workspace_id) if workspace_id else None
+    try:
+        settings = json.loads(workspace.settings_json or "{}") if workspace else {}
+    except (TypeError, ValueError):
+        settings = {}
+    if settings.get("notifications_enabled"):
+        return settings
+    if Workspace.query.count() <= 1:
+        return {
+            "notifications_enabled": True,
+            "webhook_url": app.config.get("WEBHOOK_URL", ""),
+            "webhook_secret": app.config.get("WEBHOOK_SECRET", ""),
+            "telegram_bot_token": app.config.get("TELEGRAM_BOT_TOKEN", ""),
+            "telegram_chat_id": app.config.get("TELEGRAM_CHAT_ID", ""),
+        }
+    return {}
 
 
 def _telegram_escape(value: str) -> str:
@@ -38,6 +57,8 @@ def _build_visit_payload(visit: Visit) -> dict:
         "city": visit.city,
         "email": visit.email,
         "canvas_hash": visit.canvas_hash,
+        "thumbmark_hash": visit.thumbmark_hash,
+        "visitor_id": visit.visitor_id,
         "etag": visit.etag,
         "is_vpn": visit.is_vpn,
         "is_suspicious": visit.is_suspicious,
@@ -46,6 +67,9 @@ def _build_visit_payload(visit: Visit) -> dict:
         "org": visit.org,
         "dwell_ms": visit.dwell_ms,
         "extensions_detected": visit.extensions_detected,
+        "identity_confidence": visit.identity_confidence,
+        "risk_score": visit.risk_score,
+        "match_reasons": visit.match_reasons_json,
     }
 
 
@@ -55,7 +79,7 @@ def _fire_webhook(webhook_url: str, webhook_secret: str, visit_payload: dict) ->
         headers = {"Content-Type": "application/json"}
         if webhook_secret:
             signature = hmac.new(webhook_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-            headers["X-UlrTrack-Signature"] = signature
+            headers["X-UrlTrack-Signature"] = signature
         requests.post(webhook_url, data=body, headers=headers, timeout=5)
     except Exception as exc:
         print(f"Webhook delivery error: {exc}")
@@ -73,6 +97,14 @@ def _fire_telegram(bot_token: str, chat_id: str, visit_payload: dict) -> None:
         vpn_str = "⚠️ VPN/Proxy" if visit_payload.get("is_vpn") else "✅ Clean"
         dwell_ms = visit_payload.get("dwell_ms")
         dwell_str = f"\n⏱ {_telegram_escape(str(int(dwell_ms // 1000)))}s" if isinstance(dwell_ms, int) and dwell_ms > 0 else ""
+        identity = visit_payload.get("identity_confidence")
+        risk = visit_payload.get("risk_score")
+        score_parts = []
+        if isinstance(identity, int):
+            score_parts.append(f"ID {_telegram_escape(str(identity))}%")
+        if isinstance(risk, int):
+            score_parts.append(f"Risk {_telegram_escape(str(risk))}%")
+        score_str = "\n🧠 " + " · ".join(score_parts) if score_parts else ""
 
         ext_str = ""
         extensions_detected = visit_payload.get("extensions_detected")
@@ -89,7 +121,7 @@ def _fire_telegram(bot_token: str, chat_id: str, visit_payload: dict) -> None:
             f"📍 {city}, {country}\n"
             f"📧 {email}\n"
             f"{emoji_device.get(visit_payload.get('device_type'), '🖥️')} {os_family} · {vpn_str}"
-            f"{dwell_str}{ext_str}\n"
+            f"{score_str}{dwell_str}{ext_str}\n"
             f"🕐 {timestamp}"
         )
 
@@ -119,11 +151,51 @@ def _send_telegram_text(bot_token: str, chat_id: str, text: str) -> None:
 
 
 def _dispatch_telegram(app, visit: Visit) -> None:
-    bot_token = app.config.get("TELEGRAM_BOT_TOKEN", "")
-    chat_id = app.config.get("TELEGRAM_CHAT_ID", "")
+    settings = _workspace_integrations(app, visit.workspace_id)
+    bot_token = settings.get("telegram_bot_token", "")
+    chat_id = settings.get("telegram_chat_id", "")
     if bot_token and chat_id:
         payload = _build_visit_payload(visit)
         threading.Thread(target=_fire_telegram, args=(bot_token, chat_id, payload), daemon=True).start()
+
+
+def _dispatch_notifications_once(app, visit: Visit) -> None:
+    if visit.notification_sent_at:
+        return
+
+    sent_at = datetime.utcnow()
+    updated = (
+        Visit.query.filter(Visit.id == visit.id, Visit.notification_sent_at.is_(None))
+        .update({"notification_sent_at": sent_at}, synchronize_session=False)
+    )
+    if not updated:
+        db.session.rollback()
+        return
+    db.session.commit()
+    visit.notification_sent_at = sent_at
+
+    visit_payload = _build_visit_payload(visit)
+    settings = _workspace_integrations(app, visit.workspace_id)
+    webhook_url = settings.get("webhook_url", "")
+    webhook_secret = settings.get("webhook_secret", "")
+    if webhook_url:
+        threading.Thread(
+            target=_fire_webhook,
+            args=(webhook_url, webhook_secret, visit_payload),
+            daemon=True,
+        ).start()
+    _dispatch_telegram(app, visit)
+
+
+def _schedule_dispatch_after_timeout(visit_id: int, wait_seconds: int) -> None:
+    wait_seconds = max(0, int(wait_seconds or 0))
+
+    def _enqueue():
+        log_queue.put({"type": "dispatch_visit", "visit_id": visit_id, "missing_beacon": True})
+
+    timer = threading.Timer(wait_seconds, _enqueue)
+    timer.daemon = True
+    timer.start()
 
 
 def _upsert_lead(app, visit: Visit) -> None:
@@ -132,15 +204,62 @@ def _upsert_lead(app, visit: Visit) -> None:
 
     try:
         lead = None
+
+        def _lead_by_canvas(canvas_hash):
+            if not canvas_hash:
+                return None
+            lead_match = Lead.query.filter(
+                Lead.workspace_id == visit.workspace_id,
+                Lead.all_canvas_hashes.contains(f'"{canvas_hash}"'),
+            ).first()
+            if lead_match:
+                return lead_match
+            return Lead.query.filter_by(
+                workspace_id=visit.workspace_id,
+                primary_canvas_hash=canvas_hash,
+            ).first()
+
         if visit.email:
-            lead = Lead.query.filter_by(email=visit.email).first()
-        if not lead and visit.canvas_hash:
-            lead = Lead.query.filter(Lead.all_canvas_hashes.contains(visit.canvas_hash)).first()
-            if not lead:
-                lead = Lead.query.filter_by(primary_canvas_hash=visit.canvas_hash).first()
+            lead = Lead.query.filter_by(
+                workspace_id=visit.workspace_id,
+                email=visit.email,
+            ).first()
+        if not lead:
+            lead = _lead_by_canvas(visit.canvas_hash)
+        if not lead and (visit.visitor_id or visit.thumbmark_visitor_id):
+            identity_filters = []
+            if visit.visitor_id:
+                identity_filters.append(Visit.visitor_id == visit.visitor_id)
+            if visit.thumbmark_visitor_id:
+                identity_filters.append(Visit.thumbmark_visitor_id == visit.thumbmark_visitor_id)
+            related_visits = (
+                Visit.query.filter(
+                    Visit.workspace_id == visit.workspace_id,
+                    Visit.id != visit.id,
+                )
+                .filter(or_(*identity_filters))
+                .order_by(Visit.timestamp.desc())
+                .limit(25)
+                .all()
+            )
+            for related in related_visits:
+                if related.email:
+                    lead = Lead.query.filter_by(
+                        workspace_id=visit.workspace_id,
+                        email=related.email,
+                    ).first()
+                if not lead:
+                    lead = _lead_by_canvas(related.canvas_hash)
+                if lead:
+                    break
 
         def _append(json_str, value):
-            lst = _json.loads(json_str) if json_str else []
+            try:
+                lst = _json.loads(json_str) if json_str else []
+            except (TypeError, ValueError):
+                lst = []
+            if not isinstance(lst, list):
+                lst = []
             if value and value not in lst:
                 lst.append(value)
             return _json.dumps(lst)
@@ -167,6 +286,7 @@ def _upsert_lead(app, visit: Visit) -> None:
             lead.is_vpn = lead.is_vpn or visit.is_vpn
         elif visit.email or visit.canvas_hash:
             lead = Lead(
+                workspace_id=visit.workspace_id,
                 email=visit.email,
                 primary_canvas_hash=visit.canvas_hash,
                 primary_ip=visit.ip_address,
@@ -208,12 +328,16 @@ def _cleanup_visits(app):
         time.sleep(6 * 3600)
 
 
-def _resolve_digest_timezone(app) -> ZoneInfo:
+def _resolve_digest_timezone(app, workspace_id: str | None = None) -> ZoneInfo:
     try:
         with app.app_context():
             timezone_name = (
                 db.session.query(Visit.timezone)
-                .filter(Visit.timezone.isnot(None), Visit.timezone != "")
+                .filter(
+                    Visit.workspace_id == workspace_id if workspace_id else db.true(),
+                    Visit.timezone.isnot(None),
+                    Visit.timezone != "",
+                )
                 .order_by(Visit.timestamp.desc())
                 .limit(1)
                 .scalar()
@@ -227,87 +351,47 @@ def _resolve_digest_timezone(app) -> ZoneInfo:
 
 def _send_daily_digest(app) -> None:
     with app.app_context():
-        bot_token = app.config.get("TELEGRAM_BOT_TOKEN", "")
-        chat_id = app.config.get("TELEGRAM_CHAT_ID", "")
-        if not bot_token or not chat_id:
-            return
-
         cutoff = datetime.utcnow() - timedelta(hours=24)
-        total_visits = Visit.query.filter(Visit.timestamp >= cutoff).count()
-        identified = Visit.query.filter(Visit.timestamp >= cutoff, Visit.email.isnot(None)).count()
-        vpn_count = (
-            Visit.query.filter(
-                Visit.timestamp >= cutoff,
+        for workspace in Workspace.query.all():
+            settings = _workspace_integrations(app, workspace.id)
+            bot_token = settings.get("telegram_bot_token", "")
+            chat_id = settings.get("telegram_chat_id", "")
+            if not bot_token or not chat_id:
+                continue
+
+            filters = [Visit.workspace_id == workspace.id, Visit.timestamp >= cutoff]
+            total_visits = Visit.query.filter(*filters).count()
+            identified = Visit.query.filter(*filters, Visit.email.isnot(None)).count()
+            vpn_count = Visit.query.filter(
+                *filters,
                 db.or_(Visit.is_vpn.is_(True), Visit.is_proxy.is_(True)),
             ).count()
-        )
-
-        first_visit_subquery = (
-            db.session.query(Visit.link_id, func.min(Visit.timestamp).label("first_seen"))
-            .group_by(Visit.link_id)
-            .subquery()
-        )
-        new_links_clicked = (
-            db.session.query(func.count())
-            .select_from(first_visit_subquery)
-            .filter(first_visit_subquery.c.first_seen >= cutoff)
-            .scalar()
-            or 0
-        )
-
-        top_link = (
-            db.session.query(Link.slug, func.count(Visit.id).label("visit_count"))
-            .join(Visit, Visit.link_id == Link.id)
-            .filter(Visit.timestamp >= cutoff)
-            .group_by(Link.slug)
-            .order_by(func.count(Visit.id).desc())
-            .first()
-        )
-        top_country = (
-            db.session.query(Visit.country, func.count(Visit.id).label("visit_count"))
-            .filter(Visit.timestamp >= cutoff)
-            .group_by(Visit.country)
-            .order_by(func.count(Visit.id).desc())
-            .first()
-        )
-
-        stats_dict = {
-            "total_visits": total_visits,
-            "new_links_clicked": new_links_clicked,
-            "identified": identified,
-            "vpn_count": vpn_count,
-            "top_link": top_link[0] if top_link else None,
-            "top_link_visits": top_link[1] if top_link else 0,
-            "top_country": top_country[0] if top_country else None,
-        }
-
-        summary = ""
-        if app.config.get("GEMINI_API_KEY"):
-            try:
-                from .services.ai_service import AIService
-
-                prompt = (
-                    "In max 2 righe, riassumi questi dati di tracking delle ultime 24 ore "
-                    f"in italiano, tono professionale: {stats_dict}"
-                )
-                summary = (AIService.generate(prompt, model=app.config.get("GEMINI_MODEL")) or "").strip()
-            except Exception as exc:
-                print(f"Daily digest AI error: {exc}")
-
-        tz = _resolve_digest_timezone(app)
-        today_label = datetime.now(tz).strftime("%Y-%m-%d")
-        message = (
-            f"📊 *Daily Digest - {_telegram_escape(today_label)}*\n\n"
-            f"👆 {_telegram_escape(str(total_visits))} visite · 📧 {_telegram_escape(str(identified))} email\n"
-            f"🆕 Link nuovi cliccati: {_telegram_escape(str(new_links_clicked))}\n"
-            f"🔗 Link top: /{_telegram_escape(top_link[0] if top_link else '?')} "
-            f"({_telegram_escape(str(top_link[1] if top_link else 0))} visite)\n"
-            f"🌍 Paese top: {_telegram_escape((top_country[0] or '?') if top_country else '?')}\n"
-            f"⚠️ VPN: {_telegram_escape(str(vpn_count))}"
-        )
-        if summary:
-            message += f"\n\n{_telegram_escape(summary)}"
-        _send_telegram_text(bot_token, chat_id, message)
+            top_link = (
+                db.session.query(Link.slug, func.count(Visit.id).label("visit_count"))
+                .join(Visit, Visit.link_id == Link.id)
+                .filter(*filters)
+                .group_by(Link.slug)
+                .order_by(func.count(Visit.id).desc())
+                .first()
+            )
+            top_country = (
+                db.session.query(Visit.country, func.count(Visit.id).label("visit_count"))
+                .filter(*filters)
+                .group_by(Visit.country)
+                .order_by(func.count(Visit.id).desc())
+                .first()
+            )
+            tz = _resolve_digest_timezone(app, workspace.id)
+            today_label = datetime.now(tz).strftime("%Y-%m-%d")
+            message = (
+                f"📊 *{_telegram_escape(workspace.name)} · Daily Digest - {_telegram_escape(today_label)}*\n\n"
+                f"👆 {_telegram_escape(str(total_visits))} visite · 📧 {_telegram_escape(str(identified))} email\n"
+                f"🔗 Link top: /{_telegram_escape(top_link[0] if top_link else '?')} "
+                f"({_telegram_escape(str(top_link[1] if top_link else 0))} visite)\n"
+                f"🌍 Paese top: {_telegram_escape((top_country[0] or '?') if top_country else '?')}\n"
+                f"⚠️ VPN: {_telegram_escape(str(vpn_count))}"
+            )
+            _send_telegram_text(bot_token, chat_id, message)
 
 
 def _daily_digest_loop(app) -> None:
@@ -336,12 +420,6 @@ def _followup_loop(app) -> None:
     while True:
         try:
             with app.app_context():
-                bot_token = app.config.get("TELEGRAM_BOT_TOKEN", "")
-                chat_id = app.config.get("TELEGRAM_CHAT_ID", "")
-                if not bot_token or not chat_id:
-                    time.sleep(3600)
-                    continue
-
                 followup_hours = int(app.config.get("SMART_FOLLOWUP_HOURS", 48) or 48)
                 cutoff = datetime.utcnow() - timedelta(hours=followup_hours)
                 links = (
@@ -354,7 +432,15 @@ def _followup_loop(app) -> None:
                 )
 
                 for link in links:
-                    visits = Visit.query.filter_by(link_id=link.id).order_by(Visit.timestamp.asc()).all()
+                    settings = _workspace_integrations(app, link.workspace_id)
+                    bot_token = settings.get("telegram_bot_token", "")
+                    chat_id = settings.get("telegram_chat_id", "")
+                    if not bot_token or not chat_id:
+                        continue
+                    visits = Visit.query.filter_by(
+                        link_id=link.id,
+                        workspace_id=link.workspace_id,
+                    ).order_by(Visit.timestamp.asc()).all()
                     if not visits:
                         age_hours = int((datetime.utcnow() - link.created_at).total_seconds() // 3600)
                         text = (
@@ -399,6 +485,7 @@ def _handle_task(app, task):
                 notify = task.get("notify", True)
 
                 from .utils import get_geo_data, get_reverse_dns
+                from .services.scoring import apply_visit_scoring
 
                 raw_ip = task.get("ip")
                 if raw_ip:
@@ -421,34 +508,63 @@ def _handle_task(app, task):
 
                 if not visit.email and visit.canvas_hash:
                     match = (
-                        Visit.query.filter(Visit.canvas_hash == visit.canvas_hash, Visit.email.isnot(None))
+                        Visit.query.filter(
+                            Visit.workspace_id == visit.workspace_id,
+                            Visit.canvas_hash == visit.canvas_hash,
+                            Visit.email.isnot(None),
+                        )
                         .order_by(Visit.timestamp.desc())
                         .first()
                     )
                     if match:
                         visit.email = match.email
 
+                apply_visit_scoring(
+                    visit,
+                    missing_beacon=not bool(visit.beacon_received_at),
+                    secret=app.config.get("FINGERPRINT_SECRET"),
+                    use_thumbmark_api=bool(task.get("thumbmark_api", True)),
+                )
                 db.session.commit()
                 _upsert_lead(app, visit)
 
-                visit_payload = _build_visit_payload(visit)
-                webhook_url = app.config.get("WEBHOOK_URL", "")
-                webhook_secret = app.config.get("WEBHOOK_SECRET", "")
-                if webhook_url:
-                    threading.Thread(
-                        target=_fire_webhook,
-                        args=(webhook_url, webhook_secret, visit_payload),
-                        daemon=True,
-                    ).start()
-
                 if notify or visit.visit_complete:
-                    _dispatch_telegram(app, visit)
+                    _dispatch_notifications_once(app, visit)
+            elif task.get("type") == "dispatch_visit_after_timeout":
+                visit_id = task.get("visit_id")
+                if visit_id:
+                    _schedule_dispatch_after_timeout(visit_id, task.get("wait_seconds", 0))
+            elif task.get("type") == "dispatch_visit":
+                visit = db.session.get(Visit, task.get("visit_id"))
+                if visit is None or visit.notification_sent_at:
+                    return
+                from .services.scoring import apply_visit_scoring
+
+                missing_beacon = not bool(visit.beacon_received_at)
+                if missing_beacon:
+                    visit.visit_complete = True
+                apply_visit_scoring(
+                    visit,
+                    missing_beacon=missing_beacon,
+                    secret=app.config.get("FINGERPRINT_SECRET"),
+                )
+                db.session.commit()
+                _upsert_lead(app, visit)
+                _dispatch_notifications_once(app, visit)
             elif task.get("type") == "mark_visit_complete":
                 visit = db.session.get(Visit, task.get("visit_id"))
                 if visit:
                     visit.visit_complete = True
+                    from .services.scoring import apply_visit_scoring
+
+                    apply_visit_scoring(
+                        visit,
+                        missing_beacon=not bool(visit.beacon_received_at),
+                        secret=app.config.get("FINGERPRINT_SECRET"),
+                    )
                     db.session.commit()
-                    _dispatch_telegram(app, visit)
+                    _upsert_lead(app, visit)
+                    _dispatch_notifications_once(app, visit)
             else:
                 print(f"Worker ignored unknown task type: {task.get('type')}")
     except Exception as exc:

@@ -47,6 +47,9 @@ _load_dotenv()
 class Config:
     SECRET_KEY: str = os.environ["SECRET_KEY"]
     DATABASE_URL: str = os.getenv("DATABASE_URL", DEFAULT_DB_URI)
+    SUPABASE_URL: str = os.getenv("SUPABASE_URL", "")
+    SUPABASE_ANON_KEY: str = os.getenv("SUPABASE_ANON_KEY", "")
+    SUPABASE_SERVICE_ROLE_KEY: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
     SERVER_URL: str = os.getenv("SERVER_URL", "http://127.0.0.1:8000")
@@ -56,6 +59,8 @@ class Config:
     WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "")
     TURNSTILE_SITE_KEY: str = os.getenv("TURNSTILE_SITE_KEY", "")
     TURNSTILE_SECRET_KEY: str = os.getenv("TURNSTILE_SECRET_KEY", "")
+    THUMBMARK_API_KEY: str = os.getenv("THUMBMARK_API_KEY", "")
+    THUMBMARK_API_URL: str = os.getenv("THUMBMARK_API_URL", "https://api.thumbmarkjs.com/thumbmark")
     TRUST_PROXY_HEADERS: bool = _bool_env("TRUST_PROXY_HEADERS", False)
     ANONYMIZE_IP: bool = _bool_env("ANONYMIZE_IP", True)
     REQUIRE_CONSENT: bool = _bool_env("REQUIRE_CONSENT", False)
@@ -75,18 +80,23 @@ class Config:
     SESSION_COOKIE_HTTPONLY: bool = True
     SESSION_COOKIE_SAMESITE: str = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
     SKIP_BACKGROUND_WORKER: bool = _bool_env("SKIP_BACKGROUND_WORKER", False)
-    ADMIN_BOOTSTRAP_ENABLED: bool = _bool_env("ADMIN_BOOTSTRAP_ENABLED", True)
-    SETUP_SECRET_LENGTH: int = _int_env("SETUP_SECRET_LENGTH", 24)
     MALICIOUS_IP_REFRESH_SECONDS: int = _int_env("MALICIOUS_IP_REFRESH_SECONDS", 21600)
     MALICIOUS_IP_MIN_COUNT: int = _int_env("MALICIOUS_IP_MIN_COUNT", 1000)
     SMART_FOLLOWUP_HOURS: int = _int_env("SMART_FOLLOWUP_HOURS", 48)
+    BEACON_WAIT_SECONDS: int = _int_env("BEACON_WAIT_SECONDS", 3)
+    FINGERPRINT_SECRET: str = os.getenv("FINGERPRINT_SECRET", os.environ["SECRET_KEY"])
     RESERVED_SLUGS: FrozenSet[str] = frozenset(
         {
             "dashboard",
             "login",
             "logout",
+            "register",
+            "onboarding",
+            "accept-invite",
+            "health",
             "setup",
             "api",
+            "fp",
             "static",
             "verify_captcha",
             "verify_password",
@@ -117,6 +127,9 @@ class Config:
             "WTF_CSRF_SSL_STRICT": config.WTF_CSRF_SSL_STRICT,
             "MAX_CONTENT_LENGTH": config.MAX_CONTENT_LENGTH,
             "SERVER_URL": config.SERVER_URL,
+            "SUPABASE_URL": config.SUPABASE_URL,
+            "SUPABASE_ANON_KEY": config.SUPABASE_ANON_KEY,
+            "SUPABASE_SERVICE_ROLE_KEY": config.SUPABASE_SERVICE_ROLE_KEY,
             "TELEGRAM_BOT_TOKEN": config.TELEGRAM_BOT_TOKEN,
             "TELEGRAM_CHAT_ID": config.TELEGRAM_CHAT_ID,
             "WEBHOOK_URL": config.WEBHOOK_URL,
@@ -125,6 +138,8 @@ class Config:
             "GEMINI_MODEL": config.GEMINI_MODEL,
             "TURNSTILE_SITE_KEY": config.TURNSTILE_SITE_KEY,
             "TURNSTILE_SECRET_KEY": config.TURNSTILE_SECRET_KEY,
+            "THUMBMARK_API_KEY": config.THUMBMARK_API_KEY,
+            "THUMBMARK_API_URL": config.THUMBMARK_API_URL,
             "TRUST_PROXY_HEADERS": config.TRUST_PROXY_HEADERS,
             "ANONYMIZE_IP": config.ANONYMIZE_IP,
             "VISIT_RETENTION_DAYS": config.VISIT_RETENTION_DAYS,
@@ -139,10 +154,10 @@ class Config:
             "RATE_LIMIT_REDIRECT": config.RATE_LIMIT_REDIRECT,
             "RATE_LIMIT_AUTH": config.RATE_LIMIT_AUTH,
             "CACHE_DEFAULT_TIMEOUT": config.CACHE_DEFAULT_TIMEOUT,
-            "ADMIN_BOOTSTRAP_ENABLED": config.ADMIN_BOOTSTRAP_ENABLED,
-            "SETUP_SECRET_LENGTH": config.SETUP_SECRET_LENGTH,
             "MALICIOUS_IP_REFRESH_SECONDS": config.MALICIOUS_IP_REFRESH_SECONDS,
             "MALICIOUS_IP_MIN_COUNT": config.MALICIOUS_IP_MIN_COUNT,
             "SMART_FOLLOWUP_HOURS": config.SMART_FOLLOWUP_HOURS,
+            "BEACON_WAIT_SECONDS": config.BEACON_WAIT_SECONDS,
+            "FINGERPRINT_SECRET": config.FINGERPRINT_SECRET,
             "RESERVED_SLUGS": config.RESERVED_SLUGS,
         }

@@ -1,84 +1,51 @@
 {% extends "base.html" %}
-
-{% block breadcrumb %}Campaigns / Intelligence Links{% endblock %}
+{% block title %} — Progetti{% endblock %}
 
 {% block content %}
-<div class="card">
-    <div class="card-header">
-        <span class="card-title"><i class="fa-solid fa-link"></i> Active Campaigns</span>
-        <a href="{{ url_for('dashboard.dashboard_links.create_full') }}" class="btn btn-primary">
-            <i class="fa-solid fa-plus"></i> New Campaign
-        </a>
-    </div>
+<header class="topbar">
+  <div>
+    <p class="eyebrow">{{ current_workspace.name if current_workspace else 'UrlTrack' }} / Campagne</p>
+    <h1>Progetti</h1>
+    <p>Ogni progetto raccoglie link, visite, identità e regole di protezione.</p>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{{ url_for('dashboard.dashboard_stats.global_timeline') }}">Timeline</a>
+    <a class="btn primary" href="{{ url_for('dashboard.dashboard_links.create_full') }}">Nuovo progetto</a>
+  </div>
+</header>
 
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th>Slug / Target</th>
-                <th>Defenses</th>
-                <th>Intercepts</th>
-                <th>Last Active</th>
-                <th style="text-align: right;">Controls</th>
-            </tr>
-        </thead>
-        <tbody>
-            {% for link in links %}
-            <tr>
-                <td>
-                    <div style="display: flex; gap: 0.5rem; align-items: center;">
-                        <span class="text-accent"
-                            style="font-weight: 600; font-family: 'JetBrains Mono', monospace;">/{{ link.slug }}</span>
-                        <a href="{{ url_for('public.redirect_to_url', slug=link.slug) }}" target="_blank"
-                            style="color: var(--text-muted); font-size: 0.8rem;">
-                            <i class="fa-solid fa-arrow-up-right-from-square"></i>
-                        </a>
-                    </div>
-                    {% if link.public_masked_url %}
-                    <div style="font-size: 0.75rem; color: var(--accent-success); margin-top: 2px;">
-                        <i class="fa-solid fa-mask"></i> {{ link.public_masked_url }}
-                    </div>
-                    {% endif %}
-                    <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 0.25rem;">
-                        &rarr; {{ link.destination[:40] }}...
-                    </div>
-                </td>
-                <td>
-                    <div style="display: flex; gap: 0.25rem;">
-                        {% if link.enable_captcha %}
-                        <span class="badge badge-warning" title="Captcha Enabled">Bot</span>
-                        {% endif %}
-                        {% if link.block_vpn %}
-                        <span class="badge badge-danger" title="VPN Blocking Active">VPN</span>
-                        {% endif %}
-                        {% if link.require_email %}
-                        <span class="badge badge-blue">Gate</span>
-                        {% endif %}
-                        {% if not link.enable_captcha and not link.block_vpn and not link.require_email %}
-                        <span class="badge badge-success">Open</span>
-                        {% endif %}
-                    </div>
-                </td>
-                <td>
-                    <div class="stat-value" style="font-size: 1.25rem;">{{ link.visits|length }}</div>
-                </td>
-                <td style="font-size: 0.85rem; color: var(--text-secondary);">
-                    {{ link.created_at.strftime('%Y-%m-%d') }}
-                </td>
-                <td style="text-align: right;">
-                    <div style="display: flex; justify-content: flex-end; gap: 0.5rem;">
-                        <a href="{{ url_for('dashboard.dashboard_stats.stats', slug=link.slug) }}" class="btn btn-ghost"
-                            style="padding: 0.4rem;">
-                            <i class="fa-solid fa-chart-pie"></i> Intel
-                        </a>
-                        <a href="{{ url_for('dashboard.dashboard_links.edit_link', slug=link.slug) }}"
-                            class="btn btn-ghost" style="padding: 0.4rem;">
-                            <i class="fa-solid fa-sliders"></i> Edit
-                        </a>
-                    </div>
-                </td>
-            </tr>
-            {% endfor %}
-        </tbody>
-    </table>
-</div>
+<section class="project-grid">
+  {% for link in links %}
+  <article class="project-card">
+    <div class="project-card-top">
+      <span class="folder-glyph">⌑</span>
+      <span class="badge {% if link.block_vpn or link.enable_captcha %}warn{% else %}success{% endif %}">{% if link.block_vpn or link.enable_captcha %}Protetto{% else %}Attivo{% endif %}</span>
+    </div>
+    <div>
+      <h2>{{ link.slug }}</h2>
+      <p class="project-destination">{{ link.destination }}</p>
+    </div>
+    <div class="project-meta">
+      <span>{{ link.visits|length if link.visits else 0 }} visite</span>
+      <span>{{ link.created_at.strftime('%d %b %Y') if link.created_at else '—' }}</span>
+    </div>
+    <div class="project-actions">
+      <a class="btn primary" href="{{ url_for('dashboard.dashboard_stats.stats', slug=link.slug) }}">Apri</a>
+      <a class="btn" href="{{ url_for('dashboard.dashboard_links.qr_view', slug=link.slug) }}">QR</a>
+      <a class="btn" href="{{ url_for('dashboard.dashboard_links.edit_link', slug=link.slug) }}">Modifica</a>
+      <form method="POST" action="{{ url_for('dashboard.dashboard_links.delete_link', link_id=link.id) }}" onsubmit="return confirm('Eliminare /{{ link.slug }}?')">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn" type="submit">Elimina</button>
+      </form>
+    </div>
+  </article>
+  {% else %}
+  <article class="project-card project-empty">
+    <span class="folder-glyph">+</span>
+    <h2>Nessun progetto</h2>
+    <p>Crea il primo link e inizia a raccogliere intelligence.</p>
+    <a class="btn primary" href="{{ url_for('dashboard.dashboard_links.create_full') }}">Apri Link Studio</a>
+  </article>
+  {% endfor %}
+</section>
 {% endblock %}

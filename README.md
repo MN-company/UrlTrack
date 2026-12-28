@@ -36,7 +36,6 @@ controls.
 ## Core capabilities
 
 - Short-link creation with destination protection and fallback redirects
-- Visual routing flows for gates, conditions, splits, and notifications
 - Visitor fingerprinting based on browser and device signals, with ThumbmarkJS
   used as the foundation for client-side fingerprint collection
 - Bot, scanner, VPN, proxy, and hosting-provider checks
@@ -98,12 +97,13 @@ links from one operational view.
 
 ![UrlTrack Campaign Command Center](demo-dashboard.png)
 
-### Routing flow builder
+### Routing flow builder (planned)
 
-Build visual routing flows with triggers, conditions, access gates, splits,
-fallback destinations, and real-time notifications.
+A visual builder for triggers, conditions, access gates, splits, and fallback
+destinations is on the roadmap. The mockup below shows the intended design; it
+is not part of the current release, where gates are configured per link.
 
-![UrlTrack GateFlow Studio](demo-flow-studio.png)
+![UrlTrack GateFlow Studio mockup](demo-flow-studio.png)
 
 ## Quick start
 
@@ -164,7 +164,7 @@ Minimal configuration:
 ```env
 SECRET_KEY=replace-with-a-long-random-value
 SERVER_URL=http://127.0.0.1:8000
-DATABASE_URL=sqlite:///data/urltrack.db
+DATABASE_URL=sqlite:///data/ulrtrack.db
 ```
 
 ## First-run checklist

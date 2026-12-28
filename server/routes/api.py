@@ -1,10 +1,13 @@
 import json
+from datetime import datetime
 
 from flask import Blueprint, request
 
 from ..config import Config
-from ..extensions import csrf, db, limiter
+from ..extensions import csrf, db, limiter, log_queue
 from ..models import Visit
+from ..services.scoring import apply_visit_scoring
+from ..services.thumbmark import store_thumbmark_payload
 from ..utils import safe_json, sanitize, verify_visit_token
 
 
@@ -25,6 +28,14 @@ def _validate_visit_token(data):
         return False
     verified_id = verify_visit_token(token, Config.VISIT_TOKEN_TTL_SECONDS)
     return verified_id == visit_id
+
+
+def _visit_from_payload(data):
+    try:
+        visit_id = int(data.get("visit_id", 0))
+    except (TypeError, ValueError):
+        return None
+    return db.session.get(Visit, visit_id)
 
 
 def _clean_partial_email(value: str) -> str:
@@ -89,10 +100,11 @@ def receive_beacon():
         if not _validate_visit_token(data):
             return "Unauthorized", 403
 
-        visit = db.session.get(Visit, int(data.get("visit_id", 0)))
+        visit = _visit_from_payload(data)
         if visit is None:
             return "Not found", 404
 
+        store_thumbmark_payload(visit, data)
         visit.screen_res = sanitize(data.get("screen_res"), 32) or visit.screen_res
         screen_depth = _coerce_int(data.get("screen_depth"), 1, 128)
         if screen_depth is not None:
@@ -144,7 +156,14 @@ def receive_beacon():
         dwell_ms = _coerce_int(data.get("dwell_ms"), 0, 300000)
         if dwell_ms is not None:
             visit.dwell_ms = dwell_ms
+        visit.beacon_received_at = datetime.utcnow()
+        visit.visit_complete = True
+        apply_visit_scoring(visit, secret=Config.FINGERPRINT_SECRET)
         db.session.commit()
+        try:
+            log_queue.put({"type": "enrich_visit", "visit_id": visit.id, "notify": True})
+        except Exception:
+            pass
     except Exception as exc:
         print(f"Beacon Error: {exc}")
         db.session.rollback()
@@ -159,7 +178,7 @@ def log_session():
         if not _validate_visit_token(data):
             return "Unauthorized", 403
 
-        visit = db.session.get(Visit, int(data.get("visit_id", 0)))
+        visit = _visit_from_payload(data)
         sessions = data.get("sessions") or []
         if visit is None or not isinstance(sessions, list):
             return "OK", 200
@@ -194,7 +213,10 @@ def partial_email():
     if not visit_id or not partial:
         return "Missing data", 400
 
-    visit = db.session.get(Visit, int(visit_id))
+    try:
+        visit = db.session.get(Visit, int(visit_id))
+    except (TypeError, ValueError):
+        return "Not found", 404
     if visit is None:
         return "Not found", 404
 
@@ -216,7 +238,7 @@ def dwell():
         if not _validate_visit_token(data):
             return "Unauthorized", 403
 
-        visit = db.session.get(Visit, int(data.get("visit_id", 0)))
+        visit = _visit_from_payload(data)
         if visit is None:
             return "Not found", 404
 
